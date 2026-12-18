@@ -14,16 +14,24 @@
 # Usage
 # =====
 #
-# Required variables:
+# Extra variables (pass in the AAP job template's Extra Variables or with -e).
+# Every one has a default, so none must be set:
 #
-#   target: Target HA pair (default: ha_pair). Hosts need primary_ip_address,
-#           secondary_ip_address and inventory_ip_address, same as
-#           activefw_suspend_restart.yml.
+#   target               Inventory group/host of the HA pair to reboot.          default: ha_pair
+#   boot_timeout         Max seconds to wait for a rebooted firewall to answer.  default: 1200
+#   boot_initial_delay   Seconds to wait after a restart before first checking.  default: 120
+#   boot_check_interval  Seconds between "is it up yet" checks.                  default: 30
+#   settle_time          Seconds to wait after the passive is back, before
+#                        rebooting the active. Cancel the job in this window
+#                        if anything looks wrong.                                default: 300
+#   ha_check_retries     Tries for the HA state checks after a reboot.           default: 20
+#   ha_check_delay       Seconds between HA state checks.                        default: 30
+#   failover_retries     Tries for the "peer took over" check after suspend.     default: 10
 #
-# Optional variables:
+# Taken from inventory / credentials, not set here (same as activefw_suspend_restart.yml):
 #
-#   boot_timeout: Max seconds to wait for a rebooted firewall to come back (default 1200).
-#   settle_time:  Seconds to wait after the passive is back before rebooting the active (default 300).
+#   primary_ip_address, secondary_ip_address, inventory_ip_address  (host vars)
+#   username, password  (machine credential; omitted if not defined)
 
 - hosts: "{{ target | default('ha_pair') }}"
   connection: local
@@ -31,8 +39,30 @@
 
   vars:
     ansible_python_interpreter: "{{ ansible_playbook_python }}"  # EE Python that has pan-os-python etc.
+
+    # --- Tunables: every one can be overridden with an extra variable. ---
+
+    # boot_timeout - Max seconds panos_check waits for a rebooted firewall to come back.
     boot_timeout: 1200
+
+    # boot_initial_delay - Seconds to wait after a restart before the first "is it up" check.
+    boot_initial_delay: 120
+
+    # boot_check_interval - Seconds between "is it up" checks while a firewall boots.
+    boot_check_interval: 30
+
+    # settle_time - Seconds to wait once the passive is back, before touching the active.
+    #               Cancel the job during this window if something looks wrong.
     settle_time: 300
+
+    # ha_check_retries / ha_check_delay - How long to wait for HA to settle after a reboot
+    #                                     (retries x delay seconds, default 10 minutes).
+    ha_check_retries: 20
+    ha_check_delay: 30
+
+    # failover_retries - Tries (ha_check_delay seconds apart) for the peer to go active
+    #                    after the active firewall is suspended.
+    failover_retries: 10
 
   tasks:
 
@@ -85,8 +115,8 @@
             ip_address: "{{ passive_fw }}"
             username: "{{ username | default(omit) }}"
             password: "{{ password | default(omit) }}"
-            initial_delay: 120
-            interval: 30
+            initial_delay: "{{ boot_initial_delay }}"
+            interval: "{{ boot_check_interval }}"
             timeout: "{{ boot_timeout }}"
 
         - name: Check passive firewall rejoined HA as passive
@@ -96,8 +126,8 @@
             password: "{{ password | default(omit) }}"
             cmd: 'show high-availability state'
           register: passive_state
-          retries: 20
-          delay: 30
+          retries: "{{ ha_check_retries }}"
+          delay: "{{ ha_check_delay }}"
           until:
             - passive_state.stdout is defined
             - (passive_state.stdout | from_json).response.result.group["local-info"].state == 'passive'
@@ -123,8 +153,8 @@
             password: "{{ password | default(omit) }}"
             cmd: 'show high-availability state'
           register: failover_state
-          retries: 10
-          delay: 30
+          retries: "{{ failover_retries }}"
+          delay: "{{ ha_check_delay }}"
           until:
             - (failover_state.stdout | from_json).response.result.group["local-info"].state == 'active'
             - (failover_state.stdout | from_json).response.result.group["peer-info"].state == 'suspended'
@@ -140,8 +170,8 @@
             ip_address: "{{ active_fw }}"
             username: "{{ username | default(omit) }}"
             password: "{{ password | default(omit) }}"
-            initial_delay: 120
-            interval: 30
+            initial_delay: "{{ boot_initial_delay }}"
+            interval: "{{ boot_check_interval }}"
             timeout: "{{ boot_timeout }}"
 
         - name: Make former active firewall functional again
@@ -158,8 +188,8 @@
             password: "{{ password | default(omit) }}"
             cmd: 'show high-availability state'
           register: final_state
-          retries: 20
-          delay: 30
+          retries: "{{ ha_check_retries }}"
+          delay: "{{ ha_check_delay }}"
           until:
             - final_state.stdout is defined
             - (final_state.stdout | from_json).response.result.group["local-info"].state in ['active', 'passive']
