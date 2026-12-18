@@ -22,8 +22,8 @@
 #
 # Optional variables:
 #
-#   boot_timeout:     Max seconds to wait for a rebooted firewall to come back (default 1200).
-#   pause_mid_reboot: Pause for manual verification before rebooting the active one (default false).
+#   boot_timeout: Max seconds to wait for a rebooted firewall to come back (default 1200).
+#   settle_time:  Seconds to wait after the passive is back before rebooting the active (default 300).
 
 - hosts: "{{ target | default('ha_pair') }}"
   connection: local
@@ -32,7 +32,7 @@
   vars:
     ansible_python_interpreter: "{{ ansible_playbook_python }}"  # EE Python that has pan-os-python etc.
     boot_timeout: 1200
-    pause_mid_reboot: false
+    settle_time: 300
 
   tasks:
 
@@ -103,10 +103,9 @@
             - (passive_state.stdout | from_json).response.result.group["local-info"].state == 'passive'
             - (passive_state.stdout | from_json).response.result.group["peer-info"].state == 'active'
 
-        - name: Pause for manual verification before rebooting active firewall
+        - name: Wait before rebooting active firewall (stop the job now if something looks wrong)
           ansible.builtin.pause:
-            prompt: "Passive {{ passive_fw }} is back. Press Enter to reboot active {{ active_fw }}, Ctrl+C then A to abort"
-          when: pause_mid_reboot | bool
+            seconds: "{{ settle_time }}"
 
         # ---------------- Active firewall ----------------
 
