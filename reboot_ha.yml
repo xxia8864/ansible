@@ -1,0 +1,175 @@
+---
+# reboot_ha.yml - Reboot a whole PAN-OS HA pair, passive first.
+#
+# Description
+# ===========
+#
+# 1. Make sure both members are functional and work out which one is active.
+# 2. Reboot the PASSIVE firewall, wait until it is back online and passive again.
+# 3. Suspend the ACTIVE firewall so traffic fails over gracefully, verify the
+#    other member is now active, then reboot it.
+# 4. Wait until the rebooted firewall is back online, make it functional again
+#    and verify the pair is healthy (one active, one passive).
+#
+# Usage
+# =====
+#
+# Required variables:
+#
+#   target: Target HA pair (default: ha_pair). Hosts need primary_ip_address,
+#           secondary_ip_address and inventory_ip_address, same as
+#           activefw_suspend_restart.yml.
+#
+# Optional variables:
+#
+#   boot_timeout:     Max seconds to wait for a rebooted firewall to come back (default 1200).
+#   pause_mid_reboot: Pause for manual verification before rebooting the active one (default false).
+
+- hosts: "{{ target | default('ha_pair') }}"
+  connection: local
+  gather_facts: false
+
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"  # EE Python that has pan-os-python etc.
+    boot_timeout: 1200
+    pause_mid_reboot: false
+
+  tasks:
+
+    - name: Unsuspend devices
+      paloaltonetworks.panos.panos_op:
+        ip_address: "{{ item }}"
+        username: "{{ username | default(omit) }}"
+        password: "{{ password | default(omit) }}"
+        cmd: 'request high-availability state functional'
+      loop:
+        - "{{ primary_ip_address }}"
+        - "{{ secondary_ip_address }}"
+
+    - name: Determine which firewall is active in HA
+      paloaltonetworks.panos.panos_active_in_ha:
+        skip_config_sync: true
+        ip_address: "{{ item }}"
+        username: "{{ username | default(omit) }}"
+        password: "{{ password | default(omit) }}"
+      loop:
+        - "{{ inventory_ip_address }}"
+        - "{{ primary_ip_address }}"
+        - "{{ secondary_ip_address }}"
+      register: ha_status
+
+    - name: Set active/passive devices dynamically
+      ansible.builtin.set_fact:
+        active_fw: "{{ (ha_status.results | selectattr('response.active', 'equalto', true) | list | first).item }}"
+        passive_fw: "{{ (ha_status.results | selectattr('response.active', 'equalto', false) | list | first).item }}"
+
+    # Only run the procedure once per pair: from the inventory host that is currently active.
+    - name: Reboot HA stack
+      when: ha_status.results[0].response.active
+      block:
+
+        - name: Show reboot order
+          ansible.builtin.debug:
+            msg: "Rebooting passive {{ passive_fw }} first, then active {{ active_fw }}"
+
+        # ---------------- Passive firewall ----------------
+
+        - name: Restart passive firewall
+          paloaltonetworks.panos.panos_restart:
+            ip_address: "{{ passive_fw }}"
+            username: "{{ username | default(omit) }}"
+            password: "{{ password | default(omit) }}"
+
+        - name: Wait for passive firewall to come back online
+          paloaltonetworks.panos.panos_check:
+            ip_address: "{{ passive_fw }}"
+            username: "{{ username | default(omit) }}"
+            password: "{{ password | default(omit) }}"
+            initial_delay: 120
+            interval: 30
+            timeout: "{{ boot_timeout }}"
+
+        - name: Check passive firewall rejoined HA as passive
+          paloaltonetworks.panos.panos_op:
+            ip_address: "{{ passive_fw }}"
+            username: "{{ username | default(omit) }}"
+            password: "{{ password | default(omit) }}"
+            cmd: 'show high-availability state'
+          register: passive_state
+          retries: 20
+          delay: 30
+          until:
+            - passive_state.stdout is defined
+            - (passive_state.stdout | from_json).response.result.group["local-info"].state == 'passive'
+            - (passive_state.stdout | from_json).response.result.group["peer-info"].state == 'active'
+
+        - name: Pause for manual verification before rebooting active firewall
+          ansible.builtin.pause:
+            prompt: "Passive {{ passive_fw }} is back. Press Enter to reboot active {{ active_fw }}, Ctrl+C then A to abort"
+          when: pause_mid_reboot | bool
+
+        # ---------------- Active firewall ----------------
+
+        - name: Suspend active firewall to fail over gracefully
+          paloaltonetworks.panos.panos_op:
+            ip_address: "{{ active_fw }}"
+            username: "{{ username | default(omit) }}"
+            password: "{{ password | default(omit) }}"
+            cmd: 'request high-availability state suspend'
+
+        - name: Check that former passive is now active
+          paloaltonetworks.panos.panos_op:
+            ip_address: "{{ passive_fw }}"
+            username: "{{ username | default(omit) }}"
+            password: "{{ password | default(omit) }}"
+            cmd: 'show high-availability state'
+          register: failover_state
+          retries: 10
+          delay: 30
+          until:
+            - (failover_state.stdout | from_json).response.result.group["local-info"].state == 'active'
+            - (failover_state.stdout | from_json).response.result.group["peer-info"].state == 'suspended'
+
+        - name: Restart active firewall
+          paloaltonetworks.panos.panos_restart:
+            ip_address: "{{ active_fw }}"
+            username: "{{ username | default(omit) }}"
+            password: "{{ password | default(omit) }}"
+
+        - name: Wait for former active firewall to come back online
+          paloaltonetworks.panos.panos_check:
+            ip_address: "{{ active_fw }}"
+            username: "{{ username | default(omit) }}"
+            password: "{{ password | default(omit) }}"
+            initial_delay: 120
+            interval: 30
+            timeout: "{{ boot_timeout }}"
+
+        - name: Make former active firewall functional again
+          paloaltonetworks.panos.panos_op:
+            ip_address: "{{ active_fw }}"
+            username: "{{ username | default(omit) }}"
+            password: "{{ password | default(omit) }}"
+            cmd: 'request high-availability state functional'
+
+        - name: Check HA pair is healthy
+          paloaltonetworks.panos.panos_op:
+            ip_address: "{{ active_fw }}"
+            username: "{{ username | default(omit) }}"
+            password: "{{ password | default(omit) }}"
+            cmd: 'show high-availability state'
+          register: final_state
+          retries: 20
+          delay: 30
+          until:
+            - final_state.stdout is defined
+            - (final_state.stdout | from_json).response.result.group["local-info"].state in ['active', 'passive']
+            - (final_state.stdout | from_json).response.result.group["peer-info"].state in ['active', 'passive']
+            - (final_state.stdout | from_json).response.result.group["local-info"].state !=
+              (final_state.stdout | from_json).response.result.group["peer-info"].state
+
+        - name: Show final HA state
+          ansible.builtin.debug:
+            msg: >-
+              {{ active_fw }} is {{ (final_state.stdout | from_json).response.result.group["local-info"].state }},
+              {{ passive_fw }} is {{ (final_state.stdout | from_json).response.result.group["peer-info"].state }}
